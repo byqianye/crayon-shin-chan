@@ -1,6 +1,6 @@
 use crate::{
     config::{
-        host_name, load_payload, multi_refs, normalize_site, normalize_url, parse_config,
+        host_name, load_payload_with_base, multi_refs, normalize_site, normalize_url, parse_config,
         short_hash,
     },
     http::{Net, is_http_url, match_headers},
@@ -67,11 +67,19 @@ impl Sources {
             let parsed = if source["kind"] == "multirepo" {
                 source["raw"].clone()
             } else {
+                let base = {
+                    let effective = s(&source, "effectiveUrl");
+                    if effective.is_empty() {
+                        s(&source, "url")
+                    } else {
+                        effective
+                    }
+                };
                 parse_config(
                     &source["raw"],
                     &s(&source, "id"),
                     &s(&source, "name"),
-                    &s(&source, "url"),
+                    &base,
                     number(&this.store.settings()?["timeout"], 20.0),
                 )
             };
@@ -171,7 +179,7 @@ impl Sources {
                 }
                 if address != old {
                     address_changed = true;
-                    for key in ["repos", "raw", "error", "notice"] {
+                    for key in ["repos", "raw", "error", "notice", "effectiveUrl"] {
                         item.as_object_mut().context("配置源格式无效")?.remove(key);
                     }
                     for key in [
@@ -287,10 +295,11 @@ impl Sources {
         let timeout = number(&self.store.settings()?["timeout"], 20.0);
         let cancel = CancellationToken::new();
         let fetched=async{
-            let raw=load_payload(&self.net,&address,timeout,&cancel).await?;
-            let mut parsed=parse_config(&raw,id,&name,&address,timeout);
-            let refs=multi_refs(&raw,&address);
+            let (raw, effective_address)=load_payload_with_base(&self.net,&address,timeout,&cancel).await?;
+            let mut parsed=parse_config(&raw,id,&name,&effective_address,timeout);
+            let refs=multi_refs(&raw,&effective_address);
             let mut update=json!({});
+            let mut sync_error=Value::Null;
             if !refs.is_empty()&&array(&parsed["sites"]).is_empty(){
                 let mut combined=json!({"name":name,"sites":[],"parses":[],"lives":[],"headers":[],"flags":[],"home":{"sections":[]}});
                 let mut repos=Vec::new();let mut flags=HashSet::new();
@@ -300,9 +309,11 @@ impl Sources {
                     let address = s(&reference, "url");
                     let child_name = s(&reference, "name");
                     async move {
-                        let result = load_payload(net, &address, timeout, child_cancel)
+                        let result = load_payload_with_base(net, &address, timeout, child_cancel)
                             .await
-                            .map(|raw| parse_config(&raw, id, &child_name, &address, timeout));
+                            .map(|(raw, effective_address)| {
+                                parse_config(&raw, id, &child_name, &effective_address, timeout)
+                            });
                         (address, child_name, result)
                     }
                 }))
@@ -318,14 +329,26 @@ impl Sources {
                         Err(error)=>repos.push(json!({"name":child_name,"url":address,"ok":false,"error":format!("{error:#}")})),
                     }
                 }
-                if repos.iter().all(|v|v["ok"]==false){bail!("多仓的所有子仓库均同步失败");}
+                let repo_errors = repos
+                    .iter()
+                    .filter(|repo| repo["ok"] == false)
+                    .map(|repo| format!("{}：{}", s(repo, "name"), s(repo, "error")))
+                    .collect::<Vec<_>>();
+                if !repo_errors.is_empty() {
+                    let summary = format!("子仓同步失败：{}", repo_errors.join("；"));
+                    if repo_errors.len() == repos.len() {
+                        bail!("多仓的所有子仓库均同步失败：{summary}");
+                    }
+                    sync_error = json!(summary);
+                }
                 update["kind"]=json!("multirepo");update["repos"]=json!(repos);update["raw"]=combined.clone();
                 parsed=combined;
             }else{update["kind"]=json!(if s(&source,"kind")=="file"{"file"}else{"url"});update["repos"]=Value::Null;update["raw"]=raw;}
+            update["effectiveUrl"] = json!(effective_address);
             update["siteCount"]=json!(array(&parsed["sites"]).len());
             update["usableSiteCount"]=json!(array(&parsed["sites"]).iter().filter(|v|crate::catalogue::locally_supported_site(v)).count());
             update["liveCount"]=json!(array(&parsed["lives"]).len());update["parseCount"]=json!(array(&parsed["parses"]).len());
-            update["lastSync"]=json!(now());update["error"]=Value::Null;update["notice"]=parsed["notice"].clone();
+            update["lastSync"]=json!(now());update["error"]=sync_error;update["notice"]=parsed["notice"].clone();
             Ok::<_,anyhow::Error>((parsed,update))
         }.await;
         let (mut parsed, update) = match fetched {

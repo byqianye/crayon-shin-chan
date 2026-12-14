@@ -806,6 +806,7 @@ async fn multirepo_keeps_child_resources_headers_and_home_sections() {
     let result = sources.sync(source["id"].as_str().unwrap()).await.unwrap();
     assert_eq!(result["kind"], "multirepo");
     assert_eq!(result["repos"][1]["ok"], false);
+    assert!(result["error"].as_str().unwrap().contains("坏仓"));
     let configs = sources.configs().unwrap();
     assert_eq!(
         configs[0]["sites"][0]["api"],
@@ -819,6 +820,109 @@ async fn multirepo_keeps_child_resources_headers_and_home_sections() {
     assert_eq!(
         reopened.sites().unwrap()[0]["api"],
         format!("{}/child/api.php", server.address)
+    );
+}
+
+#[tokio::test]
+async fn redirected_multirepo_and_child_resources_use_effective_urls() {
+    let server = Server::new(
+        Router::new()
+            .route(
+                "/subscribe",
+                get(|| async { axum::response::Redirect::temporary("/config/index.json") }),
+            )
+            .route(
+                "/config/index.json",
+                get(|| async {
+                    axum::Json(json!({"urls":[{"name":"子仓","url":"./child/subscribe"}]}))
+                }),
+            )
+            .route(
+                "/config/child/subscribe",
+                get(|| async {
+                    axum::response::Redirect::temporary("/config/child/data/index.json")
+                }),
+            )
+            .route(
+                "/config/child/data/index.json",
+                get(|| async {
+                    axum::Json(json!({
+                        "sites":[{"key":"redirected","name":"重定向站点","api":"./api.php"}],
+                        "spider":"./lib/spider.jar"
+                    }))
+                }),
+            ),
+    )
+    .await;
+    let folder = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(folder.path()).unwrap());
+    let sources = Sources::new(store).unwrap();
+    let source = sources
+        .add(&json!({"url":format!("{}/subscribe",server.address)}))
+        .unwrap();
+
+    let result = sources.sync(source["id"].as_str().unwrap()).await.unwrap();
+
+    assert!(result["error"].is_null());
+    assert_eq!(
+        sources.sites().unwrap()[0]["api"],
+        format!("{}/config/child/data/api.php", server.address)
+    );
+    assert_eq!(
+        sources.configs().unwrap()[0]["sites"][0]["jar"],
+        format!("{}/config/child/data/lib/spider.jar", server.address)
+    );
+}
+
+#[tokio::test]
+async fn redirected_single_source_keeps_effective_base_after_reopen() {
+    let server = Server::new(
+        Router::new()
+            .route(
+                "/subscribe",
+                get(|| async { axum::response::Redirect::temporary("/config/index.json") }),
+            )
+            .route(
+                "/config/index.json",
+                get(|| async {
+                    axum::Json(json!({
+                        "sites":[{"key":"redirected","name":"重定向站点","api":"./api.php"}],
+                        "lives":[{"name":"直播","url":"./live.m3u"}],
+                        "spider":"./lib/spider.jar"
+                    }))
+                }),
+            ),
+    )
+    .await;
+    let folder = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(folder.path()).unwrap());
+    let sources = Sources::new(store.clone()).unwrap();
+    let source = sources
+        .add(&json!({"url":format!("{}/subscribe",server.address)}))
+        .unwrap();
+
+    let result = sources.sync(source["id"].as_str().unwrap()).await.unwrap();
+    assert_eq!(
+        result["effectiveUrl"],
+        format!("{}/config/index.json", server.address)
+    );
+    assert_eq!(
+        sources.sites().unwrap()[0]["api"],
+        format!("{}/config/api.php", server.address)
+    );
+    assert_eq!(
+        sources.configs().unwrap()[0]["lives"][0]["url"],
+        format!("{}/config/live.m3u", server.address)
+    );
+
+    let reopened = Sources::new(store).unwrap();
+    assert_eq!(
+        reopened.sites().unwrap()[0]["api"],
+        format!("{}/config/api.php", server.address)
+    );
+    assert_eq!(
+        reopened.configs().unwrap()[0]["lives"][0]["url"],
+        format!("{}/config/live.m3u", server.address)
     );
 }
 

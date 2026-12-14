@@ -124,6 +124,32 @@ impl Ui {
             }
         }
     }
+    fn report_sync(self, result: Result<Vec<Value>>, label: &str) -> Option<Vec<Value>> {
+        match result {
+            Ok(values) => {
+                let failed = values
+                    .iter()
+                    .filter(|value| !s(value, "error").is_empty())
+                    .count();
+                if failed > 0 {
+                    self.notify(
+                        format!(
+                            "{label}：已处理 {} 个源，其中 {failed} 个有同步失败；详情见配置源",
+                            values.len()
+                        ),
+                        "warn",
+                    );
+                } else if !values.is_empty() {
+                    self.notify(format!("{label}：{} 个源成功", values.len()), "success");
+                }
+                Some(values)
+            }
+            Err(error) => {
+                self.notify(format!("{error:#}"), "danger");
+                None
+            }
+        }
+    }
     fn go(mut self, page: Page) {
         if matches!(
             page,
@@ -176,16 +202,7 @@ impl Ui {
             } else {
                 svc.sources.sync_all().await
             };
-            if let Some(result) = self.report(result) {
-                let failed = result.iter().filter(|v| !s(v, "error").is_empty()).count();
-                self.notify(
-                    format!(
-                        "同步完成：{} 个成功，{failed} 个失败",
-                        result.len() - failed
-                    ),
-                    if failed > 0 { "warn" } else { "success" },
-                );
-            }
+            self.report_sync(result, "同步完成");
             self.refresh();
             self.busy.set(false);
         });
@@ -405,7 +422,10 @@ fn App() -> Element {
         let svc = ui.backend();
         ui.report(crate::presets::ensure(&svc.sources).await);
         ui.refresh();
-        ui.report(crate::presets::sync_remote(&svc.sources).await);
+        ui.report_sync(
+            crate::presets::sync_remote(&svc.sources).await,
+            "肥猫订阅同步完成",
+        );
         ui.refresh();
     });
     runtime::install(ui);

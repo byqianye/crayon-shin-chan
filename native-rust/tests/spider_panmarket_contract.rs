@@ -545,6 +545,21 @@ async fn apk_zip_crc_and_feimao_local_jar_md5_are_verified_as_data() {
         1
     );
     assert!(!f.store.root.join("bundle").exists());
+    let f = Fixture::new().await;
+    let config =
+        json!({"spider":format!("./SPIDER.JAR;md5;{:x}",md5::compute(jar)),"version":"20261205"})
+            .to_string();
+    {
+        let mut state = f.state.lock().unwrap();
+        state.name = "肥猫20261205.zip".into();
+        state.payload = archive(&[
+            ("bundle/config.json", config.as_bytes()),
+            ("bundle/SPIDER.JAR", jar),
+        ]);
+    }
+    let id = f.download_id().await;
+    let result = f.call("action", json!({"action":id})).await.unwrap();
+    assert_eq!(result["download"]["jarMd5Verified"], true);
     for bad in [
         "crc",
         "missing-manifest",
@@ -598,6 +613,27 @@ async fn apk_zip_crc_and_feimao_local_jar_md5_are_verified_as_data() {
             0
         );
     }
+}
+
+#[tokio::test]
+async fn archive_path_budget_rejects_oversized_entry_names() {
+    let f = Fixture::new().await;
+    let long_path = format!("{}.txt", "a".repeat(8190));
+    {
+        let mut state = f.state.lock().unwrap();
+        state.name = "archive.zip".into();
+        state.payload = archive(&[(long_path.as_str(), b"inert")]);
+    }
+    let id = f.download_id().await;
+    let error = f.call("action", json!({"action":id})).await.unwrap_err();
+    assert!(format!("{error:#}").contains("下载或文件校验失败"));
+    assert_eq!(f.state.lock().unwrap().generation, 2);
+    assert_eq!(
+        std::fs::read_dir(f.store.root.join("downloads/panmarket"))
+            .unwrap()
+            .count(),
+        0
+    );
 }
 
 #[tokio::test]

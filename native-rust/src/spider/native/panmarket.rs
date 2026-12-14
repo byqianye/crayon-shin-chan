@@ -19,6 +19,9 @@ use std::{
 
 const MAX_ITEMS: usize = 20_000;
 const MAX_FIELD: usize = 8192;
+const MAX_ARCHIVE_PATH: usize = MAX_FIELD;
+const MAX_ARCHIVE_PATH_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CENTRAL_DIRECTORY: u64 = MAX_ARCHIVE_PATH_BYTES as u64 + MAX_ITEMS as u64 * 46;
 const MAX_DOWNLOAD: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_EXPANDED: u64 = 8 * 1024 * 1024 * 1024;
 const MAX_MANIFEST: u64 = 4 * 1024 * 1024;
@@ -997,6 +1000,7 @@ fn validate_archive(
             json!({"archiveValidation":if matches!(ext.as_str(),"rar"|"7z"){"unsupported"}else{"notApplicable"}}),
         );
     }
+    preflight_zip_central_directory(file)?;
     let mut zip = zip::ZipArchive::new(file).context("PanMarket 压缩归档无效")?;
     anyhow::ensure!(
         !zip.is_empty() && zip.len() <= MAX_ITEMS,
@@ -1007,6 +1011,7 @@ fn validate_archive(
     let mut manifest = None;
     let mut configurations = Vec::new();
     let mut jar_hashes = HashMap::new();
+    let mut archive_path_bytes = 0_usize;
     let mut buffer = [0_u8; 64 * 1024];
     for index in 0..zip.len() {
         anyhow::ensure!(
@@ -1014,15 +1019,28 @@ fn validate_archive(
             "下载已取消"
         );
         let mut entry = zip.by_index(index).context("PanMarket 归档条目无效")?;
-        let path = entry.name()?.trim_end_matches('/').to_owned();
+        let raw_path = entry.name()?;
+        let path = raw_path.trim_end_matches('/');
+        anyhow::ensure!(
+            !path.is_empty() && path.len() <= MAX_ARCHIVE_PATH,
+            "PanMarket 归档路径过长或为空"
+        );
+        archive_path_bytes = archive_path_bytes
+            .checked_add(path.len())
+            .context("PanMarket 归档路径总长度溢出")?;
+        anyhow::ensure!(
+            archive_path_bytes <= MAX_ARCHIVE_PATH_BYTES,
+            "PanMarket 归档路径总长度超过上限"
+        );
         anyhow::ensure!(
             archive_path(&path)
-                && names.insert(path.to_lowercase())
+                && names.insert(path.to_ascii_lowercase())
                 && entry
                     .unix_mode()
                     .is_none_or(|mode| mode & 0o170000 != 0o120000),
             "PanMarket 归档包含不安全或重复路径"
         );
+        let path = path.to_owned();
         anyhow::ensure!(entry.size() <= MAX_DOWNLOAD, "PanMarket 归档条目过大");
         expanded = expanded
             .checked_add(entry.size())
@@ -1056,7 +1074,7 @@ fn validate_archive(
             if collect {
                 bytes.extend_from_slice(&buffer[..read]);
             }
-            if is_feimao(name) && path.ends_with(".jar") {
+            if is_feimao(name) && is_jar_path(&path) {
                 md5.consume(&buffer[..read]);
             }
         }
@@ -1068,7 +1086,7 @@ fn validate_archive(
             if path.rsplit('/').next() == Some("config.json") {
                 configurations.push((path.clone(), bytes));
             }
-            if path.ends_with(".jar") {
+            if is_jar_path(&path) {
                 jar_hashes.insert(path, format!("{:x}", md5.compute()));
             }
         }
@@ -1126,6 +1144,101 @@ fn validate_archive(
         result["activated"] = json!(false);
     }
     Ok(result)
+}
+
+fn preflight_zip_central_directory(file: &mut File) -> Result<()> {
+    const EOCD_LEN: usize = 22;
+    const EOCD_SIGNATURE: [u8; 4] = *b"PK\x05\x06";
+    const ZIP64_LOCATOR_LEN: usize = 20;
+    const ZIP64_EOCD_LEN: usize = 56;
+    let file_len = file.seek(SeekFrom::End(0))?;
+    let tail_len = usize::try_from(file_len.min((EOCD_LEN + u16::MAX as usize) as u64))?;
+    anyhow::ensure!(tail_len >= EOCD_LEN, "PanMarket 压缩归档无效");
+    file.seek(SeekFrom::End(-(tail_len as i64)))?;
+    let mut tail = vec![0_u8; tail_len];
+    file.read_exact(&mut tail)?;
+    let eocd = tail
+        .windows(EOCD_LEN)
+        .enumerate()
+        .rev()
+        .find_map(|(offset, bytes)| {
+            (bytes[..4] == EOCD_SIGNATURE
+                && u16::from_le_bytes([bytes[20], bytes[21]]) as usize
+                    <= tail_len.saturating_sub(offset + EOCD_LEN))
+            .then_some(offset)
+        })
+        .context("PanMarket 压缩归档缺少中央目录结束记录")?;
+    let eocd_offset = file_len
+        .checked_sub(tail_len as u64)
+        .and_then(|start| start.checked_add(eocd as u64))
+        .context("PanMarket 压缩归档偏移无效")?;
+    let entries_field = u16::from_le_bytes([tail[eocd + 8], tail[eocd + 9]]);
+    let total_entries_field = u16::from_le_bytes([tail[eocd + 10], tail[eocd + 11]]);
+    let central_size_field = u32::from_le_bytes([
+        tail[eocd + 12],
+        tail[eocd + 13],
+        tail[eocd + 14],
+        tail[eocd + 15],
+    ]);
+    let central_offset_field = u32::from_le_bytes([
+        tail[eocd + 16],
+        tail[eocd + 17],
+        tail[eocd + 18],
+        tail[eocd + 19],
+    ]);
+    let needs_zip64 = entries_field == u16::MAX
+        || total_entries_field == u16::MAX
+        || central_size_field == u32::MAX
+        || central_offset_field == u32::MAX;
+    let (entries, central_size) = if needs_zip64 {
+        anyhow::ensure!(
+            eocd_offset >= ZIP64_LOCATOR_LEN as u64,
+            "PanMarket ZIP64 目录定位记录无效"
+        );
+        let locator_offset = eocd_offset - ZIP64_LOCATOR_LEN as u64;
+        file.seek(SeekFrom::Start(locator_offset))?;
+        let mut locator = [0_u8; ZIP64_LOCATOR_LEN];
+        file.read_exact(&mut locator)?;
+        anyhow::ensure!(
+            locator[..4] == *b"PK\x06\x07",
+            "PanMarket ZIP64 目录定位记录无效"
+        );
+        let zip64_offset = u64::from_le_bytes(locator[8..16].try_into().unwrap());
+        anyhow::ensure!(
+            zip64_offset
+                .checked_add(ZIP64_EOCD_LEN as u64)
+                .is_some_and(|end| end <= file_len),
+            "PanMarket ZIP64 目录记录无效"
+        );
+        file.seek(SeekFrom::Start(zip64_offset))?;
+        let mut zip64 = [0_u8; ZIP64_EOCD_LEN];
+        file.read_exact(&mut zip64)?;
+        anyhow::ensure!(zip64[..4] == *b"PK\x06\x06", "PanMarket ZIP64 目录记录无效");
+        (
+            u64::from_le_bytes(zip64[32..40].try_into().unwrap()),
+            u64::from_le_bytes(zip64[40..48].try_into().unwrap()),
+        )
+    } else {
+        (
+            u64::from(total_entries_field),
+            u64::from(central_size_field),
+        )
+    };
+    anyhow::ensure!(
+        entries > 0 && entries <= MAX_ITEMS as u64,
+        "PanMarket 归档文件数量无效"
+    );
+    anyhow::ensure!(
+        central_size <= MAX_CENTRAL_DIRECTORY,
+        "PanMarket 归档中央目录超过上限"
+    );
+    file.seek(SeekFrom::Start(0))?;
+    Ok(())
+}
+
+fn is_jar_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".jar")
 }
 
 fn apk_manifest(bytes: &[u8]) -> Result<Value> {
@@ -1342,6 +1455,21 @@ fn binary_manifest(bytes: &[u8]) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn central_directory_preflight_rejects_oversized_declared_directory() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("oversized.zip");
+        let mut bytes = vec![0_u8; 22];
+        bytes[..4].copy_from_slice(b"PK\x05\x06");
+        bytes[8..10].copy_from_slice(&1_u16.to_le_bytes());
+        bytes[10..12].copy_from_slice(&1_u16.to_le_bytes());
+        bytes[12..16].copy_from_slice(&(MAX_CENTRAL_DIRECTORY as u32 + 1).to_le_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        let mut file = File::open(path).unwrap();
+        let error = preflight_zip_central_directory(&mut file).unwrap_err();
+        assert!(format!("{error:#}").contains("中央目录超过上限"));
+    }
 
     #[tokio::test]
     async fn failed_initialization_never_accumulates_partial_categories_across_retries() {

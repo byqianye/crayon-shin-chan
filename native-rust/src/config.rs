@@ -520,12 +520,23 @@ pub async fn load_payload(
     timeout: f64,
     cancel: &CancellationToken,
 ) -> Result<Value> {
+    load_payload_with_base(net, address, timeout, cancel)
+        .await
+        .map(|(raw, _)| raw)
+}
+
+pub(crate) async fn load_payload_with_base(
+    net: &Net,
+    address: &str,
+    timeout: f64,
+    cancel: &CancellationToken,
+) -> Result<(Value, String)> {
     if cancel.is_cancelled() {
         bail!("请求已取消");
     }
     if !is_http_url(address) {
         let bytes = read_local_source(address, cancel).await?;
-        return parse_payload(&bytes, "");
+        return Ok((parse_payload(&bytes, "")?, address.to_owned()));
     }
     let response = net
         .get_limited(
@@ -541,7 +552,8 @@ pub async fn load_payload(
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    parse_payload(&response.bytes, content_type)
+    let base = response.url;
+    Ok((parse_payload(&response.bytes, content_type)?, base))
 }
 
 pub(crate) async fn read_local_source(
