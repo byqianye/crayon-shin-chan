@@ -203,6 +203,20 @@ impl Net {
     ) -> Result<String> {
         Ok(self.get(url, headers, timeout, cancel).await?.text())
     }
+
+    pub async fn text_limited(
+        &self,
+        url: &str,
+        headers: &Value,
+        timeout: f64,
+        cancel: &CancellationToken,
+        max_bytes: usize,
+    ) -> Result<String> {
+        Ok(self
+            .get_limited(url, headers, timeout, cancel, max_bytes)
+            .await?
+            .text())
+    }
 }
 
 fn build_client(reject_cross_origin: bool) -> Result<Client> {

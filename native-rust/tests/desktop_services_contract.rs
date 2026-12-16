@@ -4,7 +4,7 @@ use crayon_core::{
     ai,
     catalogue::Catalogue,
     config::MAX_CONFIG_SOURCE_BYTES,
-    live::{self, Live},
+    live::{self, Live, MAX_LIVE_SOURCE_BYTES},
     media::Media,
     model::{array, s},
     presets,
@@ -13,11 +13,12 @@ use crayon_core::{
 };
 use serde_json::{Value, json};
 use std::{
+    fs::File,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -109,6 +110,135 @@ async fn live_loads_uppercase_http_sources_and_preserves_normalized_metadata() {
         group["channels"][0]["urls"][0]["url"],
         "HTTP://media.invalid/live.m3u8"
     );
+}
+
+#[tokio::test]
+async fn live_rejects_oversized_source_before_reading_its_body() {
+    let server = Server::new(Router::new().route(
+        "/channels",
+        get(|| async {
+            axum::response::Response::builder()
+                .header("content-length", (MAX_LIVE_SOURCE_BYTES + 1).to_string())
+                .body(axum::body::Body::from_stream(
+                    futures_util::stream::pending::<Result<axum::body::Bytes, std::io::Error>>(),
+                ))
+                .unwrap()
+        }),
+    ))
+    .await;
+    let folder = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(folder.path()).unwrap());
+    store
+        .write(
+            "sources",
+            &json!([{
+                "id":"s","name":"来源","enabled":true,"url":server.address,
+                "raw":{"lives":[{"url":format!("{}/channels",server.address)}]}
+            }]),
+        )
+        .unwrap();
+    let live = Live::new(Arc::new(
+        Media::new(Arc::new(Catalogue::new(Arc::new(
+            Sources::new(store).unwrap(),
+        ))))
+        .unwrap(),
+    ));
+
+    let loaded = tokio::time::timeout(Duration::from_secs(2), live.load(false))
+        .await
+        .expect("the source size must be rejected before its body arrives")
+        .unwrap();
+
+    let source = &loaded["sources"][1];
+    assert!(
+        s(source, "error").contains(&MAX_LIVE_SOURCE_BYTES.to_string()),
+        "unexpected source result: {source}"
+    );
+    assert_eq!(source["channels"], 0);
+}
+
+#[tokio::test]
+async fn live_rejects_oversized_local_source() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("channels.txt");
+    File::create(&path)
+        .unwrap()
+        .set_len((MAX_LIVE_SOURCE_BYTES + 1) as u64)
+        .unwrap();
+    let address = path.to_string_lossy().into_owned();
+    let store = Arc::new(Store::open(folder.path()).unwrap());
+    store
+        .write(
+            "sources",
+            &json!([{
+                "id":"s","name":"来源","enabled":true,"url":address,
+                "raw":{"lives":[{"url":address}]}
+            }]),
+        )
+        .unwrap();
+    let live = Live::new(Arc::new(
+        Media::new(Arc::new(Catalogue::new(Arc::new(
+            Sources::new(store).unwrap(),
+        ))))
+        .unwrap(),
+    ));
+
+    let loaded = live.load(false).await.unwrap();
+    let source = &loaded["sources"][1];
+    assert!(
+        s(source, "error").contains(&MAX_LIVE_SOURCE_BYTES.to_string()),
+        "unexpected source result: {source}"
+    );
+    assert_eq!(source["channels"], 0);
+}
+
+#[tokio::test]
+async fn live_rejects_oversized_unknown_length_source_without_waiting_for_eof() {
+    let server = Server::new(Router::new().route(
+        "/channels",
+        get(|| async {
+            let oversized = vec![b'a'; MAX_LIVE_SOURCE_BYTES + 1];
+            axum::response::Response::builder()
+                .body(axum::body::Body::from_stream(
+                    futures_util::stream::once(async move {
+                        Ok::<_, std::io::Error>(axum::body::Bytes::from(oversized))
+                    })
+                    .chain(futures_util::stream::pending::<
+                        Result<axum::body::Bytes, std::io::Error>,
+                    >()),
+                ))
+                .unwrap()
+        }),
+    ))
+    .await;
+    let folder = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(folder.path()).unwrap());
+    store
+        .write(
+            "sources",
+            &json!([{
+                "id":"s","name":"来源","enabled":true,"url":server.address,
+                "raw":{"lives":[{"url":format!("{}/channels",server.address)}]}
+            }]),
+        )
+        .unwrap();
+    let live = Live::new(Arc::new(
+        Media::new(Arc::new(Catalogue::new(Arc::new(
+            Sources::new(store).unwrap(),
+        ))))
+        .unwrap(),
+    ));
+
+    let loaded = tokio::time::timeout(Duration::from_secs(5), live.load(false))
+        .await
+        .expect("an oversized unknown-length body must be rejected before EOF")
+        .unwrap();
+    let source = &loaded["sources"][1];
+    assert!(
+        s(source, "error").contains(&MAX_LIVE_SOURCE_BYTES.to_string()),
+        "unexpected source result: {source}"
+    );
+    assert_eq!(source["channels"], 0);
 }
 
 #[tokio::test]

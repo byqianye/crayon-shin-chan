@@ -13,9 +13,12 @@ use std::{
     sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
+use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 pub const BUILTIN: &str = "游戏赛事,#genre#\ndanking直播,huya://10188\n";
+pub const MAX_LIVE_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LIVE_API_BYTES: usize = 4 * 1024 * 1024;
 static ATTR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)([\w-]+)="([^"]*)""#).expect("constant regex"));
 static ADDRESS: LazyLock<Regex> = LazyLock::new(|| {
@@ -225,11 +228,12 @@ impl Live {
                 if crate::http::is_http_url(&address) {
                     sources
                         .net
-                        .text(
+                        .text_limited(
                             &address,
                             &self.media.headers(&address)?,
                             timeout,
                             &CancellationToken::new(),
+                            MAX_LIVE_SOURCE_BYTES,
                         )
                         .await
                 } else {
@@ -240,7 +244,16 @@ impl Live {
                     } else {
                         std::path::PathBuf::from(&address)
                     };
-                    Ok(tokio::fs::read_to_string(path).await?)
+                    let mut bytes = Vec::new();
+                    tokio::fs::File::open(path)
+                        .await?
+                        .take((MAX_LIVE_SOURCE_BYTES + 1) as u64)
+                        .read_to_end(&mut bytes)
+                        .await?;
+                    if bytes.len() > MAX_LIVE_SOURCE_BYTES {
+                        bail!("本地直播源超过 {MAX_LIVE_SOURCE_BYTES} 字节上限");
+                    }
+                    String::from_utf8(bytes).context("本地直播源不是有效 UTF-8")
                 }
             }
             .await;
@@ -391,11 +404,12 @@ impl Live {
         let result = if capture[1].eq_ignore_ascii_case("huya") {
             let referer = "https://www.huya.com/";
             let text = net
-                .text(
+                .text_limited(
                     &format!("https://mp.huya.com/cache.php?m=Live&do=profileRoom&roomid={room}"),
                     &json!({"Referer":referer,"Accept":"application/json, text/plain, */*"}),
                     12.0,
                     &cancel,
+                    MAX_LIVE_API_BYTES,
                 )
                 .await?;
             let payload: Value =
@@ -426,7 +440,13 @@ impl Live {
         } else {
             let referer = "https://live.douyin.com/";
             let home = net
-                .get(referer, &json!({"Accept":"text/html"}), 12.0, &cancel)
+                .get_limited(
+                    referer,
+                    &json!({"Accept":"text/html"}),
+                    12.0,
+                    &cancel,
+                    MAX_LIVE_API_BYTES,
+                )
                 .await?;
             let cookie = home
                 .headers
@@ -437,7 +457,15 @@ impl Live {
                 .collect::<Vec<_>>()
                 .join("; ");
             let query = "aid=6383&app_name=douyin_web&live_id=1&device_platform=web&language=zh-CN&enter_from=web_live&cookie_enabled=true&screen_width=1920&screen_height=1080&browser_language=zh-CN&browser_platform=Win32&browser_name=Chrome&browser_version=126.0.0.0";
-            let text=net.text(&format!("{referer}webcast/room/web/enter/?{query}&web_rid={room}"),&json!({"Referer":format!("{referer}{room}"),"Cookie":cookie,"Accept":"application/json, text/plain, */*"}),12.0,&cancel).await?;
+            let text = net
+                .text_limited(
+                    &format!("{referer}webcast/room/web/enter/?{query}&web_rid={room}"),
+                    &json!({"Referer":format!("{referer}{room}"),"Cookie":cookie,"Accept":"application/json, text/plain, */*"}),
+                    12.0,
+                    &cancel,
+                    MAX_LIVE_API_BYTES,
+                )
+                .await?;
             douyin_result(
                 &serde_json::from_str(&text).context("抖音返回的不是 JSON，可能需要签名参数了")?,
             )?
