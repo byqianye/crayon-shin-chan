@@ -159,6 +159,8 @@ impl Sources {
 
     pub fn update(&self, id: &str, patch: &Value) -> Result<Value> {
         let mut address_changed = false;
+        let mut name_changed = false;
+        let mut old_name = String::new();
         let next = self.store.update("sources", json!([]), |list| {
             let item = list
                 .as_array_mut()
@@ -167,8 +169,12 @@ impl Sources {
                 .find(|v| s(v, "id") == id)
                 .context("配置源不存在")?;
             let old = s(item, "url");
+            old_name = s(item, "name");
             for key in ["name", "enabled"] {
                 if let Some(value) = patch.get(key) {
+                    if key == "name" {
+                        name_changed = item.get(key) != Some(value);
+                    }
                     item[key] = value.clone();
                 }
             }
@@ -202,6 +208,20 @@ impl Sources {
                 .write()
                 .map_err(|_| anyhow::anyhow!("配置缓存锁异常"))?
                 .remove(id);
+        } else if name_changed {
+            let mut cache = self
+                .parsed
+                .write()
+                .map_err(|_| anyhow::anyhow!("配置缓存锁异常"))?;
+            if let Some(parsed) = cache.get_mut(id)
+                && let Some(sites) = parsed["sites"].as_array_mut()
+            {
+                for site in sites {
+                    if s(site, "sourceName") == old_name {
+                        site["sourceName"] = next["name"].clone();
+                    }
+                }
+            }
         }
         self.invalidate();
         Ok(next)

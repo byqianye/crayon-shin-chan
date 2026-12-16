@@ -573,6 +573,28 @@ impl Drop for Server {
     }
 }
 
+#[tokio::test]
+async fn renaming_config_source_updates_cached_site_source_name() {
+    let server = Server::new(Router::new().route(
+        "/config",
+        get(|| async { axum::Json(json!({"sites":[{"key":"native","api":"csp_SP360"}]})) }),
+    ))
+    .await;
+    let folder = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(folder.path()).unwrap());
+    let sources = Sources::new(store).unwrap();
+    let source = sources
+        .add(&json!({"name":"旧来源","url":format!("{}/config", server.address)}))
+        .unwrap();
+    let id = source["id"].as_str().unwrap();
+    sources.sync(id).await.unwrap();
+    assert_eq!(sources.sites().unwrap()[0]["sourceName"], "旧来源");
+
+    sources.update(id, &json!({"name":"新来源"})).unwrap();
+
+    assert_eq!(sources.sites().unwrap()[0]["sourceName"], "新来源");
+}
+
 #[test]
 fn tvbox_types_spider_defaults_and_relative_resources_match_contract() {
     let raw = json!({"spider":"./spider.jar;md5;abc","header":{"Referer":"https://ref.invalid"},"sites":[
