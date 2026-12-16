@@ -19,8 +19,11 @@ use url::Url;
 // Smith-Rosco/WebPages/pages/动漫/82.html (snapshot dated 2025-10-19).
 fn base(site: &Value) -> Result<Url> {
     let mut url = Url::parse(&s(site, "api")).context("Animoe 站点地址无效")?;
-    if !matches!(url.scheme(), "http" | "https") {
-        bail!("Animoe 站点必须使用 HTTP 或 HTTPS");
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        bail!("Animoe 站点必须使用无凭据的 HTTP 或 HTTPS 地址");
     }
     url.set_path("/");
     url.set_query(None);
@@ -110,7 +113,11 @@ fn same_origin(base: &str, target: &str) -> bool {
     Url::parse(base)
         .ok()
         .zip(Url::parse(target).ok())
-        .is_some_and(|(base, target)| base.origin() == target.origin())
+        .is_some_and(|(base, target)| {
+            target.username().is_empty()
+                && target.password().is_none()
+                && base.origin() == target.origin()
+        })
 }
 
 fn detail_address(site: &Value, id: &str) -> Result<String> {
@@ -120,7 +127,9 @@ fn detail_address(site: &Value, id: &str) -> Result<String> {
     } else {
         root.join(id)?
     };
-    if address.origin() != root.origin() || route_id(address.as_str(), "/info/").is_none() {
+    if !same_origin(root.as_str(), address.as_str())
+        || route_id(address.as_str(), "/info/").is_none()
+    {
         bail!("Animoe 详情地址无效");
     }
     Ok(address.to_string())
@@ -415,7 +424,7 @@ pub async fn resolve(
 ) -> Result<Value> {
     let root = base(site)?;
     let page = root.join(address)?;
-    if page.origin() != root.origin() || !page.path().starts_with("/play/") {
+    if !same_origin(root.as_str(), page.as_str()) || !page.path().starts_with("/play/") {
         bail!("Animoe 播放页地址无效");
     }
     let input = fetch(sources, site, page.as_str(), false, cancel).await?;

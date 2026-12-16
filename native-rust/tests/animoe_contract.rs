@@ -353,3 +353,38 @@ async fn invalid_detail_and_cancelled_request_do_not_reach_network() {
     );
     assert!(fixture.calls.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn userinfo_urls_are_rejected_before_requests() {
+    let fixture = Fixture::new().await;
+    let credentialed = fixture
+        .address
+        .replacen("http://", "http://user:password@", 1);
+
+    assert!(
+        fixture
+            .request(json!({"ids":format!("{credentialed}/info/264.html")}))
+            .await
+            .is_err()
+    );
+    assert!(
+        fixture
+            .resolve(&format!("{credentialed}/play/264-1-1.html"))
+            .await
+            .is_err()
+    );
+
+    let mut site = fixture.site.clone();
+    site["api"] = json!(credentialed);
+    assert!(
+        animoe::request(
+            &fixture.sources,
+            &site,
+            &json!({"ac":"list"}),
+            &CancellationToken::new()
+        )
+        .await
+        .is_err()
+    );
+    assert!(fixture.calls.lock().unwrap().is_empty());
+}

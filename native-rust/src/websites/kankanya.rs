@@ -47,6 +47,9 @@ fn base(site: &Value) -> Result<Url> {
     root.set_fragment(None);
     Ok(root)
 }
+fn same_origin(base: &Url, target: &Url) -> bool {
+    target.username().is_empty() && target.password().is_none() && base.origin() == target.origin()
+}
 fn timeout(sources: &Sources, site: &Value) -> Result<Duration> {
     Ok(Duration::from_secs_f64(
         number(
@@ -158,7 +161,7 @@ async fn fetch_raw(
         let response = request.send().await.context("看看鸭网络请求失败")?;
         let status = response.status().as_u16();
         let address = response.url().clone();
-        if address.origin() != base(site)?.origin() {
+        if !same_origin(&base(site)?, &address) {
             bail!("看看鸭页面重定向到其他站点");
         }
         if !(200..300).contains(&status) {
@@ -221,9 +224,11 @@ async fn page(
     cancel: &CancellationToken,
 ) -> Result<String> {
     let root = base(site)?;
-    if Url::parse(address)?.origin() != root.origin() {
+    let address = Url::parse(address)?;
+    if !same_origin(&root, &address) {
         bail!("看看鸭请求地址必须属于当前站点");
     }
+    let address = address.as_str();
     let header = headers(sources, site, address)?;
     let shared = session(&root, &header)?;
     let mut session = tokio::select! { biased; _=cancel.cancelled()=>bail!("请求已取消"), guard=shared.lock()=>guard };
@@ -318,13 +323,15 @@ fn node_text(node: ElementRef<'_>) -> String {
 }
 fn classes(input: &str, address: &str) -> Vec<Value> {
     let html = Html::parse_document(input);
-    let origin = Url::parse(address).ok().map(|v| v.origin());
+    let base = Url::parse(address).ok();
     let mut seen = HashSet::new();
     select(html.root_element(), ".navbar-item a[href]")
         .into_iter()
         .filter_map(|node| {
             let link = absolutize(node.value().attr("href")?, address);
-            if Url::parse(&link).ok().map(|v| v.origin()) != origin {
+            let base = base.as_ref()?;
+            let target = Url::parse(&link).ok()?;
+            if !same_origin(base, &target) {
                 return None;
             }
             let id = route_id(&link, "/type/")?;
@@ -338,14 +345,16 @@ fn classes(input: &str, address: &str) -> Vec<Value> {
 }
 fn items(input: &str, address: &str) -> Vec<Value> {
     let html = Html::parse_document(input);
-    let origin = Url::parse(address).ok().map(|v| v.origin());
+    let base = Url::parse(address).ok();
     let mut seen = HashSet::new();
     select(html.root_element(), ".module-poster-item, .module-card-item").into_iter().filter_map(|node| {
         let link = node.value().attr("href").map(str::to_owned).or_else(|| select(node, "a[href]").into_iter().find_map(|node| {
             let raw = node.value().attr("href")?; route_id(&absolutize(raw, address), "/detail/").map(|_| raw.to_owned())
         }))?;
         let link = absolutize(&link, address); route_id(&link, "/detail/")?;
-        if Url::parse(&link).ok().map(|v| v.origin()) != origin || !seen.insert(link.clone()) { return None; }
+        let base = base.as_ref()?;
+        let target = Url::parse(&link).ok()?;
+        if !same_origin(base, &target) || !seen.insert(link.clone()) { return None; }
         let name = node.value().attr("title").filter(|v| !v.trim().is_empty()).map(str::to_owned)
             .unwrap_or_else(|| extract(node, "img&&alt", address, &["alt"]));
         let name = if name.is_empty() { extract(node, ".module-poster-item-title", address, &["Text"]) } else { name };
@@ -369,7 +378,7 @@ fn pagecount(input: &str, current: usize) -> usize {
 fn detail(input: &str, address: &str) -> Result<Value> {
     let html = Html::parse_document(input);
     let root = html.root_element();
-    let origin = Url::parse(address)?.origin();
+    let base = Url::parse(address)?;
     let name = extract(root, ".module-info-heading h1", address, &["Text"]);
     if name.is_empty() {
         bail!("看看鸭详情页缺少名称，页面结构可能已变化");
@@ -394,7 +403,7 @@ fn detail(input: &str, address: &str) -> Result<Value> {
             .filter_map(|node| {
                 let link = absolutize(node.value().attr("href")?, address);
                 let target = Url::parse(&link).ok()?;
-                if target.origin() != origin
+                if !same_origin(&base, &target)
                     || !target.path().starts_with("/play/")
                     || !seen.insert(link.clone())
                 {
@@ -487,7 +496,7 @@ pub async fn request(
         } else {
             root.join(&id)?
         };
-        if address.origin() != root.origin() || route_id(address.as_str(), "/detail/").is_none() {
+        if !same_origin(&root, &address) || route_id(address.as_str(), "/detail/").is_none() {
             bail!("看看鸭详情地址无效");
         }
         let input = page(sources, site, address.as_str(), cancel).await?;
@@ -628,7 +637,7 @@ pub async fn resolve(
 ) -> Result<Value> {
     let root = base(site)?;
     let address = root.join(address)?;
-    if address.origin() != root.origin() || !address.path().starts_with("/play/") {
+    if !same_origin(&root, &address) || !address.path().starts_with("/play/") {
         bail!("看看鸭播放页地址无效");
     }
     let input = page(sources, site, address.as_str(), cancel).await?;

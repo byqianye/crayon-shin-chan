@@ -361,6 +361,43 @@ async fn media_redirect_does_not_register_site_credentials_for_the_cdn() {
     assert!(result["header"].get("Cookie").is_none());
     assert!(result["header"].get("Authorization").is_none());
 }
+
+#[tokio::test]
+async fn userinfo_urls_are_rejected_before_requests() {
+    let fixture = Fixture::new().await;
+    let credentialed = fixture
+        .address
+        .replacen("http://", "http://user:password@", 1);
+    let detail = format!("{credentialed}/detail/106162.html");
+    let play = format!("{credentialed}/play/good2.html");
+
+    assert!(fixture.request(json!({"ids":detail})).await.is_err());
+    assert!(
+        kankanya::resolve(
+            &fixture.sources,
+            &fixture.site,
+            &play,
+            &CancellationToken::new()
+        )
+        .await
+        .is_err()
+    );
+
+    let mut site = fixture.site.clone();
+    site["api"] = json!(credentialed);
+    assert!(
+        kankanya::request(
+            &fixture.sources,
+            &site,
+            &json!({"ac":"list"}),
+            &CancellationToken::new()
+        )
+        .await
+        .is_err()
+    );
+    assert!(fixture.calls.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn public_check_failure_and_changed_script_are_reported() {
     let mut fixture = Fixture::new().await;
