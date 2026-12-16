@@ -125,6 +125,16 @@ impl Fixture {
                         }
                         "/youku/redirect" => (StatusCode::FOUND,[("location",format!("{base}/capture?token=must-not-follow"))],"private-response-secret").into_response(),
                         "/360" => {
+                            if query.get("kw").is_some_and(|title| title == "缺集匹配") {
+                                let title = query.get("kw").unwrap();
+                                return axum::Json(json!({"data":{"longData":{"rows":[{
+                                    "title":title,
+                                    "playlinks":{"qq":[
+                                        {"period_alias":"1","url":"https://v.qq.com/x/cover/cid/qvid123.html"},
+                                        {"period_alias":"3","url":"https://v.qq.com/x/cover/cid/qvid123.html"}
+                                    ]}
+                                }]}}})).into_response();
+                            }
                             if let Some(platform)=query.get("kw").and_then(|title|title.strip_prefix("三平台")) {
                                 let (key,url)=match platform {
                                     "腾讯"=>("qq","https://v.qq.com/x/cover/cid/qvid123.html"),
@@ -548,6 +558,19 @@ async fn source_danmaku_iqiyi_album_lookup_selects_exact_episode_and_parses_dura
 }
 
 #[tokio::test]
+async fn source_danmaku_does_not_substitute_a_neighboring_360_episode() {
+    let f = Fixture::new().await;
+    let result = f
+        .service()
+        .load(automatic("缺集匹配", "2"), CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert_eq!(result.provider.as_deref(), Some("dandan"));
+    assert!(!f.recorded().iter().any(|call| call.uri.starts_with("/qq/")));
+}
+
+#[tokio::test]
 async fn source_danmaku_validates_match_vod_url_even_when_title_episode_is_cached() {
     let f = Fixture::new().await;
     let service = f.service();
@@ -576,6 +599,26 @@ fn with_vod_url(title: &str, url: &str) -> SourceDanmakuRequest {
         index: "2".into(),
         vod_url: Some(url.into()),
     }
+}
+
+#[tokio::test]
+async fn source_danmaku_match_cache_identity_includes_the_vod_url() {
+    let f = Fixture::new().await;
+    let service = f.service();
+    for oid in [1, 8] {
+        let result = service
+            .load(
+                with_vod_url("同名影片", &format!("{}/bili?oid={oid}", f.base)),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(!result.cache_hit);
+    }
+
+    let calls = f.recorded();
+    assert!(calls.iter().any(|call| call.uri == "/bili?oid=1"));
+    assert!(calls.iter().any(|call| call.uri == "/bili?oid=8"));
 }
 
 #[tokio::test]

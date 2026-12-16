@@ -7,6 +7,7 @@ use regex::Regex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
     io::Read,
@@ -383,10 +384,18 @@ impl SourceDanmaku {
                     let url = Url::parse(raw).context("来源弹幕影片地址无效")?;
                     Self::native_platform(&url)?;
                 }
+                let mut vod_identity = [0u8; 32];
+                if let Some(url) = vod_url.as_deref().filter(|url| !url.trim().is_empty()) {
+                    vod_identity = Sha256::digest(url.trim().as_bytes()).into();
+                }
                 format!(
-                    "match:{}|{}",
+                    "match:{}|{}|{}",
                     Self::normalized(title),
-                    Self::episode(index)?
+                    Self::episode(index)?,
+                    vod_identity
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>()
                 )
             }
         };
@@ -600,19 +609,24 @@ impl SourceDanmaku {
         if rows.len() > 2000 {
             bail!("360 弹幕分集数量超过预算");
         }
+        let rows = rows
+            .iter()
+            .filter(|row| row.is_object())
+            .collect::<Vec<_>>();
         let selected = rows
             .iter()
-            .find(|row| scalar_text(&row["period_alias"]) == episode.to_string());
-        let selected = if let Some(selected) = selected {
-            Some(selected)
-        } else {
-            let mut rows = rows
+            .find(|row| Self::episode(&scalar_text(&row["period_alias"])).ok() == Some(episode));
+        let selected = match selected {
+            Some(selected) => Some(*selected),
+            None if rows
                 .iter()
-                .filter(|row| row.is_object())
-                .collect::<Vec<_>>();
-            rows.sort_by_key(|row| Self::episode(&scalar_text(&row["period_alias"])).unwrap_or(0));
-            rows.get(episode.saturating_sub(1).min(rows.len().saturating_sub(1)))
-                .copied()
+                .any(|row| Self::episode(&scalar_text(&row["period_alias"])).is_ok()) =>
+            {
+                None
+            }
+            None => rows
+                .get(episode.saturating_sub(1).min(rows.len().saturating_sub(1)))
+                .copied(),
         };
         Ok(selected
             .and_then(|row| row["url"].as_str())
